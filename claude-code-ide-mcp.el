@@ -671,14 +671,15 @@ straight through."
 ;;; WebSocket Server
 
 
-(defun claude-code-ide-mcp--find-free-port (session)
+(defun claude-code-ide-mcp--find-free-port (session &optional port)
   "Start a WebSocket server for SESSION on a free port in the configured range.
+With PORT, start it on PORT or fail.
 The server callbacks close over SESSION, so every connection event is
 routed to its owning instance without any registry lookup.
 Returns a cons cell (SERVER . PORT)."
-  (let ((min-port (car claude-code-ide-mcp-port-range))
-        (max-port (cdr claude-code-ide-mcp-port-range))
-        (max-attempts claude-code-ide-mcp-max-port-attempts)
+  (let ((min-port (or port (car claude-code-ide-mcp-port-range)))
+        (max-port (if port (1+ port) (cdr claude-code-ide-mcp-port-range)))
+        (max-attempts (if port 1 claude-code-ide-mcp-max-port-attempts))
         (attempts 0)
         (found-port nil))
     (claude-code-ide-debug "Starting port search in range %d-%d" min-port max-port)
@@ -1009,12 +1010,13 @@ file receives `claude-code-ide-mcp--empty-selection'."
 
 ;;; Public API
 
-(defun claude-code-ide-mcp-create-session (project-dir session-id &optional instance-name)
+(defun claude-code-ide-mcp-create-session (project-dir session-id &optional instance-name port)
   "Create a new MCP session for PROJECT-DIR with SESSION-ID.
 INSTANCE-NAME is the user-visible instance name, or nil for the
 unnamed instance.  Always creates a fresh session with its own
 WebSocket server, port and lockfile; a project may own any number of
-concurrent sessions.  Returns the session object."
+concurrent sessions.  The server listens on PORT, or on a free port
+when PORT is nil.  Returns the session object."
   (claude-code-ide-debug "=== Starting MCP server ===")
   (let* ((project-dir (expand-file-name project-dir))
          (session (make-claude-code-ide-mcp-session
@@ -1030,7 +1032,7 @@ concurrent sessions.  Returns the session object."
                    ;; here leaves nothing listening
                    :auth-token (when claude-code-ide-mcp-require-auth-token
                                  (claude-code-ide-mcp--generate-auth-token))))
-         (server-and-port (claude-code-ide-mcp--find-free-port session))
+         (server-and-port (claude-code-ide-mcp--find-free-port session port))
          (server (car server-and-port))
          (port (cdr server-and-port)))
 

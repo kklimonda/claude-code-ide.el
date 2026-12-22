@@ -4763,6 +4763,537 @@ With KEEP, leave the connection open and return (STATUS . PROCESS)."
        (claude-code-ide-tests--stop-all-sessions)
        (claude-code-ide-tests--clear-processes)))))
 
+;;; Rexel backend tests
+
+(defvar rexel-undoable-close)
+(defvar rexel-kill-buffer-action)
+
+(defmacro claude-code-ide-tests--with-rexel-mocks (spec &rest body)
+  "Run BODY with the rexel backend's external calls mocked.
+SPEC is a plist: :new-output, the JSON `rex new' prints (nil: it fails),
+:show-buffer non-nil to make `rexel-show-block' create a block buffer.
+Binds `calls', an alist of what was called, newest first."
+  (declare (indent 1))
+  `(let ((calls nil)
+         (block-buffers nil)
+         (spec (list ,@spec)))
+     (cl-letf (((symbol-function 'claude-code-ide-rexel-available-p) (lambda () t))
+               ((symbol-function 'claude-code-ide-rexel--program) (lambda () "/opt/rex"))
+               ((symbol-function 'call-process)
+                (lambda (program _infile destination _display &rest args)
+                  (push (cons 'call-process (cons program args)) calls)
+                  (cond
+                   ((equal (car args) "new")
+                    (if-let* ((out (plist-get spec :new-output)))
+                        (progn (when destination (insert out)) 0)
+                      (when destination (insert "Error: no server"))
+                      1))
+                   (t 0))))
+               ((symbol-function 'rexel-connect)
+                (lambda (host &optional callback)
+                  (push (list 'rexel-connect host) calls)
+                  (when callback (funcall callback))))
+               ((symbol-function 'rexel-show-block)
+                (lambda (host sid bid &optional action)
+                  (push (list 'rexel-show-block host sid bid action) calls)
+                  (when (plist-get spec :show-buffer)
+                    (push (cons bid (generate-new-buffer "*rex:test:1*")) block-buffers))))
+               ((symbol-function 'rexel-block-buffer)
+                (lambda (bid) (cdr (assoc bid block-buffers))))
+               ((symbol-function 'claude-code-ide-rexel--start-waiter)
+                (lambda (rex bid)
+                  (push (list 'start-waiter rex bid) calls)
+                  (make-process :name "mock-rex-wait" :command '("sleep" "30")
+                                :noquery t))))
+       (unwind-protect
+           (progn ,@body)
+         (dolist (entry block-buffers)
+           (when (buffer-live-p (cdr entry))
+             (let ((kill-buffer-hook nil)) (kill-buffer (cdr entry)))))
+         (dolist (proc (process-list))
+           (when (string-prefix-p "mock-rex-wait" (process-name proc))
+             (delete-process proc)))))))
+
+(defconst claude-code-ide-tests--rex-new-json
+  "{\"session_id\":\"session:1\",\"initial_windows\":[{\"window_id\":\"window:1\",\"block_ids\":[\"block:1\"],\"revision\":1}]}"
+  "Output of `rex new --json' for the rexel backend tests.")
+
+(ert-deftest claude-code-ide-test-rexel-new-args ()
+  "The `rex new' command line carries label, directory, env and command."
+  (should (equal (claude-code-ide-rexel--new-args
+                  "claude-proj-1" "/tmp/proj" '("A=1" "B=2") "claude -c")
+                 '("new" "--json" "claude-proj-1" "--cwd" "/tmp/proj"
+                   "--env" "A=1" "--env" "B=2"
+                   "--" "/bin/sh" "-c" "export A=1; export B=2; claude -c")))
+  (should (equal (claude-code-ide-rexel--new-args "l" "/tmp" nil "claude")
+                 '("new" "--json" "l" "--cwd" "/tmp" "--" "/bin/sh" "-c" "claude"))))
+
+(ert-deftest claude-code-ide-test-rexel-export-script ()
+  "Exported values are shell-quoted and may contain `='."
+  (should (equal (claude-code-ide-rexel--export-script
+                  '("TERM_PROGRAM=emacs" "X=a b=c" "E="))
+                 (concat "export TERM_PROGRAM=emacs; "
+                         "export X=" (shell-quote-argument "a b=c") "; "
+                         "export E=" (shell-quote-argument "") "; ")))
+  ;; The script sets what it says in a real shell.
+  (should (equal (shell-command-to-string
+                  (concat (claude-code-ide-rexel--export-script '("X=a b'c=d"))
+                          "printf %s \"$X\""))
+                 "a b'c=d")))
+
+(ert-deftest claude-code-ide-test-rexel-created-ids ()
+  "The session and block IDs are read from `rex new' output."
+  (should (equal (claude-code-ide-rexel--created-ids
+                  (json-parse-string claude-code-ide-tests--rex-new-json
+                                     :object-type 'alist))
+                 '("session:1" . "block:1")))
+  (should-error (claude-code-ide-rexel--created-ids
+                 '((session_id . "session:1") (initial_windows . [])))))
+
+(ert-deftest claude-code-ide-test-rexel-create-terminal ()
+  "A new instance runs in a Rex session and gets rexel's block buffer."
+  (claude-code-ide-tests--with-rexel-mocks
+   (:new-output claude-code-ide-tests--rex-new-json :show-buffer t)
+   (let* ((result (claude-code-ide-rexel-create-terminal
+                   "*claude-code[proj]*" "/tmp/proj" "claude --flag"
+                   '("CLAUDE_CODE_SSE_PORT=12345") "claude-proj-1"))
+          (buffer (car result))
+          (new (seq-find (lambda (c) (and (eq (car c) 'call-process)
+                                          (equal (nth 2 c) "new")))
+                         calls)))
+     (should (equal (buffer-name buffer) "*claude-code[proj]*"))
+     (should (processp (cdr result)))
+     (should (equal (cdr new)
+                    '("/opt/rex" "new" "--json" "claude-proj-1" "--cwd" "/tmp/proj"
+                      "--env" "CLAUDE_CODE_SSE_PORT=12345"
+                      "--" "/bin/sh" "-c"
+                      "export CLAUDE_CODE_SSE_PORT=12345; claude --flag")))
+     ;; The block is shown in no window; claude-code-ide displays it.
+     (should (equal (assq 'rexel-show-block calls)
+                    '(rexel-show-block nil "session:1" "block:1"
+                                       (display-buffer-no-window
+                                        (allow-no-window . t)))))
+     (should (equal (assq 'start-waiter calls)
+                    '(start-waiter "/opt/rex" "block:1")))
+     ;; Killing the buffer ends the CLI at once.
+     (with-current-buffer buffer
+       (should (local-variable-p 'rexel-undoable-close))
+       (should-not rexel-undoable-close)
+       (should (eq rexel-kill-buffer-action 'close))
+       (should claude-code-ide-rexel--instance-buffer)
+       (should (eq claude-code-ide-rexel--waiter (cdr result))))
+     (should (equal (process-get (cdr result) 'claude-code-ide-rexel-ids)
+                    '("session:1" . "block:1"))))))
+
+(ert-deftest claude-code-ide-test-rexel-create-terminal-no-buffer ()
+  "Without a block buffer in time, the Rex session is destroyed."
+  (claude-code-ide-tests--with-rexel-mocks
+   (:new-output claude-code-ide-tests--rex-new-json :show-buffer nil)
+   (let ((claude-code-ide-rexel-attach-timeout 0.1))
+     (should-error (claude-code-ide-rexel-create-terminal
+                    "*claude-code[proj]*" "/tmp/proj" "claude" nil "claude-proj-1"))
+     (should (member '(call-process "/opt/rex" "kill" "session:1") calls))
+     (should-not (assq 'start-waiter calls)))))
+
+(ert-deftest claude-code-ide-test-rexel-create-terminal-rex-fails ()
+  "A failing `rex new' is an error that shows nothing."
+  (claude-code-ide-tests--with-rexel-mocks
+   (:new-output nil)
+   (let ((err (should-error (claude-code-ide-rexel-create-terminal
+                             "*claude-code[proj]*" "/tmp/proj" "claude" nil
+                             "claude-proj-1"))))
+     (should (string-match-p "no server" (error-message-string err))))
+   (should-not (assq 'rexel-show-block calls))))
+
+(ert-deftest claude-code-ide-test-rexel-create-terminal-remote-dir ()
+  "A remote working directory is refused."
+  (claude-code-ide-tests--with-rexel-mocks
+   (:new-output claude-code-ide-tests--rex-new-json :show-buffer t)
+   (should-error (claude-code-ide-rexel-create-terminal
+                  "*claude-code[proj]*" "/ssh:host:/proj" "claude" nil "claude-proj-1")
+                 :type 'user-error)
+   (should-not calls)))
+
+(defun claude-code-ide-tests--fake-rex (dir)
+  "Write a fake rex into DIR whose `wait' sleeps $3 seconds, exit 7."
+  (let ((file (expand-file-name "rex" dir)))
+    (with-temp-file file
+      (insert "#!/bin/sh\nsleep \"${3:-30}\"\nexit 7\n"))
+    (set-file-modes file #o755)
+    file))
+
+(ert-deftest claude-code-ide-test-rexel-waiter ()
+  "The waiter ends with rex wait, and when Emacs closes its input."
+  (let* ((dir (make-temp-file "cci-rexel" t))
+         (rex (claude-code-ide-tests--fake-rex dir)))
+    (unwind-protect
+        (let ((wait-for (lambda (proc)
+                          (with-timeout (10 (error "Waiter still running"))
+                            (while (process-live-p proc)
+                              (accept-process-output proc 0.05)))
+                          (process-exit-status proc))))
+          ;; rex wait exits: the waiter exits with its status.
+          (let ((proc (make-process
+                       :name "cci-rexel-waiter" :connection-type 'pipe :noquery t
+                       :command (list "/bin/sh" "-c"
+                                      claude-code-ide-rexel--waiter-script
+                                      rex "block:1"))))
+            ;; The fake sleeps 30 s by default; end it through Emacs instead
+            (process-send-eof proc)
+            (should-not (eq (funcall wait-for proc) 0)))
+          ;; A fake whose wait returns at once: its status comes through.
+          (with-temp-file rex (insert "#!/bin/sh\nexit 7\n"))
+          (let ((proc (make-process
+                       :name "cci-rexel-waiter" :connection-type 'pipe :noquery t
+                       :command (list "/bin/sh" "-c" claude-code-ide-rexel--waiter-script
+                                      rex "block:1"))))
+            (should (eq (funcall wait-for proc) 7))))
+      (delete-directory dir t))))
+
+(ert-deftest claude-code-ide-test-rexel-ghostel-terminal-p ()
+  "Ghostel's input and key handling covers rexel block buffers."
+  (let ((claude-code-ide-terminal-backend 'rexel))
+    (should (claude-code-ide--ghostel-terminal-p)))
+  (let ((claude-code-ide-terminal-backend 'ghostel))
+    (should (claude-code-ide--ghostel-terminal-p)))
+  (let ((claude-code-ide-terminal-backend 'vterm))
+    (should-not (claude-code-ide--ghostel-terminal-p)))
+  (let ((claude-code-ide-terminal-backend 'rexel)
+        (sent nil))
+    (cl-letf (((symbol-function 'ghostel-send-string)
+               (lambda (string) (push string sent))))
+      (claude-code-ide--terminal-send-string "hi")
+      (claude-code-ide--terminal-send-escape)
+      (claude-code-ide--terminal-send-return))
+    (should (equal sent '("\r" "\e" "hi")))))
+
+(ert-deftest claude-code-ide-test-rexel-reflow-advice ()
+  "The rexel backend gets ghostel's reflow guard."
+  (should (equal (alist-get 'rexel claude-code-ide--reflow-advice)
+                 (alist-get 'ghostel claude-code-ide--reflow-advice))))
+
+(ert-deftest claude-code-ide-test-rexel-sync-dimensions-skipped ()
+  "Terminal size syncing leaves rexel blocks to rexel."
+  (let ((claude-code-ide-terminal-backend 'rexel)
+        (resized nil)
+        (proc (make-process :name "cci-rexel-sync" :command '("sleep" "30") :noquery t)))
+    (unwind-protect
+        (with-temp-buffer
+          (cl-letf (((symbol-function 'get-buffer-process) (lambda (_) proc))
+                    ((symbol-function 'set-process-window-size)
+                     (lambda (&rest args) (push args resized))))
+            (claude-code-ide--sync-terminal-dimensions (current-buffer) (selected-window)))
+          (should-not resized))
+      (delete-process proc))))
+
+(ert-deftest claude-code-ide-test-rexel-ensure-backend ()
+  "A missing rexel is reported as a user error."
+  (let ((claude-code-ide-terminal-backend 'rexel))
+    (cl-letf (((symbol-function 'claude-code-ide-rexel-available-p) (lambda () nil)))
+      (should-error (claude-code-ide--terminal-ensure-backend) :type 'user-error))
+    (cl-letf (((symbol-function 'claude-code-ide-rexel-available-p) (lambda () t)))
+      (should-not (claude-code-ide--terminal-ensure-backend)))))
+
+(ert-deftest claude-code-ide-test-rexel-terminal-session ()
+  "The terminal session of the rexel backend comes from Rex."
+  (let ((claude-code-ide-terminal-backend 'rexel)
+        (args nil)
+        (buffer (generate-new-buffer "*rex:test:1*"))
+        (proc (make-process :name "cci-rexel-session" :command '("sleep" "30") :noquery t)))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claude-code-ide--terminal-ensure-backend) #'ignore)
+                  ((symbol-function 'claude-code-ide--build-claude-command)
+                   (lambda (&rest _) "claude --flag"))
+                  ((symbol-function 'claude-code-ide-rexel-create-terminal)
+                   (lambda (&rest a)
+                     (setq args a)
+                     (with-current-buffer buffer (rename-buffer (car a)))
+                     (cons buffer proc))))
+          (let ((result (claude-code-ide--create-terminal-session
+                         "*claude-code[proj]*" "/tmp/proj" 12345 nil nil "proj-session")))
+            (should (eq (car result) buffer))
+            (should (eq (cdr result) proc))
+            (should (equal (nth 0 args) "*claude-code[proj]*"))
+            (should (equal (nth 1 args) "/tmp/proj"))
+            (should (equal (nth 2 args) "claude --flag"))
+            (should (member "CLAUDE_CODE_SSE_PORT=12345" (nth 3 args)))
+            (should (equal (nth 4 args) "proj-session"))
+            (with-current-buffer buffer
+              (should (null ghostel-set-title-function)))))
+      (delete-process proc)
+      (when (buffer-live-p buffer) (kill-buffer buffer)))))
+
+;;; Rexel reattach tests
+
+(defmacro claude-code-ide-tests--with-rexel-state (&rest body)
+  "Run BODY with `claude-code-ide-rexel-state-file' in a temporary directory."
+  (declare (indent 0))
+  `(let* ((dir (make-temp-file "cci-rexel-state" t))
+          (claude-code-ide-rexel-state-file (expand-file-name "state.eld" dir)))
+     (unwind-protect (progn ,@body)
+       (delete-directory dir t))))
+
+(defun claude-code-ide-tests--rexel-entry (n &rest overrides)
+  "Return a recorded instance number N, with OVERRIDES applied."
+  (let ((entry (list :session-id (format "claude-proj-%d" n)
+                     :directory "/tmp/proj/" :port (+ 20000 n) :tools-port 30000
+                     :instance-name nil :buffer-name "*claude-code[proj]*"
+                     :rex-session (format "session:%d" n)
+                     :rex-block (format "block:%d" n)
+                     :started "2026-01-01 10:00:00")))
+    (while overrides
+      (setq entry (plist-put entry (pop overrides) (pop overrides))))
+    entry))
+
+(ert-deftest claude-code-ide-test-rexel-find-free-port-given ()
+  "With a port, the WebSocket server starts there or not at all."
+  (let ((ports nil))
+    (cl-letf (((symbol-function 'websocket-server)
+               (lambda (port &rest _) (push port ports) (list :mock-server t))))
+      (should (equal (cdr (claude-code-ide-mcp--find-free-port nil 23456)) 23456))
+      (should (equal ports '(23456))))
+    (setq ports nil)
+    (cl-letf (((symbol-function 'websocket-server)
+               (lambda (port &rest _) (push port ports) (error "Address in use"))))
+      (should-error (claude-code-ide-mcp--find-free-port nil 23456))
+      (should (equal ports '(23456))))))
+
+(ert-deftest claude-code-ide-test-rexel-record-session ()
+  "Recording an instance stores its Rex IDs and replaces an older record."
+  (claude-code-ide-tests--with-rexel-state
+   (let ((proc (make-process :name "cci-rexel-record" :command '("sleep" "30")
+                             :noquery t)))
+     (unwind-protect
+         (progn
+           (process-put proc 'claude-code-ide-rexel-ids '("session:1" . "block:1"))
+           (claude-code-ide-rexel-record-session
+            proc '(:session-id "claude-proj-1" :port 20001))
+           (claude-code-ide-rexel-record-session
+            proc '(:session-id "claude-proj-2" :port 20002))
+           (claude-code-ide-rexel-record-session
+            proc '(:session-id "claude-proj-1" :port 20003))
+           (let ((state (claude-code-ide-rexel--read-state)))
+             (should (equal (mapcar (lambda (e) (plist-get e :session-id)) state)
+                            '("claude-proj-1" "claude-proj-2")))
+             (should (equal (plist-get (car state) :port) 20003))
+             (should (equal (plist-get (car state) :rex-session) "session:1"))
+             (should (equal (plist-get (car state) :rex-block) "block:1"))))
+       (delete-process proc)))
+   ;; A process without Rex IDs records nothing
+   (let ((proc (make-process :name "cci-rexel-record" :command '("sleep" "30")
+                             :noquery t)))
+     (unwind-protect
+         (progn
+           (claude-code-ide-rexel-record-session proc '(:session-id "claude-proj-3"))
+           (should (= 2 (length (claude-code-ide-rexel--read-state)))))
+       (delete-process proc)))))
+
+(ert-deftest claude-code-ide-test-rexel-read-state-unreadable ()
+  "A missing or broken state file reads as no instances."
+  (claude-code-ide-tests--with-rexel-state
+   (should-not (claude-code-ide-rexel--read-state))
+   (with-temp-file claude-code-ide-rexel-state-file (insert "(unbalanced"))
+   (should-not (claude-code-ide-rexel--read-state))))
+
+(ert-deftest claude-code-ide-test-rexel-cli-running-p ()
+  "The CLI runs when a process has its IDE port in the environment."
+  (let ((envs '("/bin/claude --flag CLAUDE_CODE_SSE_PORT=20001 TERM=x"
+                "/bin/zsh CLAUDE_CODE_SSE_PORT=200015")))
+    (should (claude-code-ide-rexel--cli-running-p 20001 envs))
+    (should-not (claude-code-ide-rexel--cli-running-p 20002 envs))
+    (should-not (claude-code-ide-rexel--cli-running-p 2000 envs))
+    ;; Nothing to go by: assume it runs
+    (should (claude-code-ide-rexel--cli-running-p 20002 nil))))
+
+(ert-deftest claude-code-ide-test-rexel-orphans ()
+  "Orphans run in Rex but not in Emacs; records of ended ones are dropped."
+  (claude-code-ide-tests--with-rexel-state
+   (claude-code-ide-rexel--write-state
+    (list (claude-code-ide-tests--rexel-entry 1)  ; orphan
+          (claude-code-ide-tests--rexel-entry 2)  ; runs in Emacs
+          (claude-code-ide-tests--rexel-entry 3)  ; Rex session gone
+          (claude-code-ide-tests--rexel-entry 4))) ; CLI gone
+   (cl-letf (((symbol-function 'claude-code-ide-rexel--live-sessions)
+              (lambda () '("session:1" "session:2" "session:4")))
+             ((symbol-function 'claude-code-ide-rexel--process-environments)
+              (lambda () '("claude CLAUDE_CODE_SSE_PORT=20001"
+                           "claude CLAUDE_CODE_SSE_PORT=20002"
+                           "claude CLAUDE_CODE_SSE_PORT=20003"))))
+     (should (equal (mapcar (lambda (e) (plist-get e :session-id))
+                            (claude-code-ide-rexel-orphans '("claude-proj-2")))
+                    '("claude-proj-1")))
+     (should (equal (mapcar (lambda (e) (plist-get e :session-id))
+                            (claude-code-ide-rexel--read-state))
+                    '("claude-proj-1" "claude-proj-2"))))))
+
+(ert-deftest claude-code-ide-test-rexel-keep-blocks-and-detach ()
+  "Exiting Emacs and detaching keep the instances' blocks running."
+  (let ((instance (generate-new-buffer "*cci-rexel-instance*"))
+        (other (generate-new-buffer "*cci-rexel-other*"))
+        (waiter (make-process :name "cci-rexel-detach" :command '("sleep" "30")
+                              :noquery t)))
+    (unwind-protect
+        (progn
+          (with-current-buffer instance
+            (setq-local rexel-kill-buffer-action 'close)
+            (setq claude-code-ide-rexel--instance-buffer t
+                  claude-code-ide-rexel--waiter waiter))
+          (claude-code-ide-rexel--keep-all-blocks)
+          (should (eq (buffer-local-value 'rexel-kill-buffer-action instance) 'keep))
+          (should-not (local-variable-p 'rexel-kill-buffer-action other))
+          (should (memq #'claude-code-ide-rexel--keep-all-blocks kill-emacs-hook))
+          ;; Detaching works only in an instance's buffer
+          (should-error (claude-code-ide-rexel-detach other) :type 'user-error)
+          (with-current-buffer instance
+            (setq-local rexel-kill-buffer-action 'close))
+          (let ((action nil))
+            (with-current-buffer instance
+              (add-hook 'kill-buffer-hook
+                        (lambda () (setq action rexel-kill-buffer-action)) nil t))
+            (claude-code-ide-rexel-detach instance)
+            (should (eq action 'keep)))
+          (should-not (buffer-live-p instance))
+          (should-not (process-live-p waiter)))
+      (dolist (buffer (list instance other))
+        (when (buffer-live-p buffer) (kill-buffer buffer)))
+      (when (process-live-p waiter) (delete-process waiter)))))
+
+(ert-deftest claude-code-ide-test-rexel-ensure-tools-server ()
+  "A stopped tools server starts on the instance's port; another port warns."
+  (let ((bound nil)
+        (warnings nil)
+        (running nil))
+    (cl-letf (((symbol-function 'claude-code-ide-mcp-server-get-port) (lambda () running))
+              ((symbol-function 'claude-code-ide-mcp-server-ensure-server)
+               (lambda () (setq bound claude-code-ide-mcp-server-port)))
+              ((symbol-function 'display-warning)
+               (lambda (_type message &rest _) (push message warnings))))
+      (let ((claude-code-ide-mcp-server-port nil))
+        (claude-code-ide--rexel-ensure-tools-server 30000)
+        (should (eq bound 30000))
+        (should-not warnings))
+      ;; A pinned port wins
+      (let ((claude-code-ide-mcp-server-port 31000))
+        (claude-code-ide--rexel-ensure-tools-server 30000)
+        (should (eq bound 31000))
+        (should (= 1 (length warnings))))
+      (setq running 30000 bound nil warnings nil)
+      (claude-code-ide--rexel-ensure-tools-server 30000)
+      (should-not bound)
+      (should-not warnings)
+      (setq running 32000)
+      (claude-code-ide--rexel-ensure-tools-server 30000)
+      (should (string-match-p "32000" (car warnings)))
+      ;; No recorded port: nothing to do
+      (setq warnings nil)
+      (claude-code-ide--rexel-ensure-tools-server nil)
+      (should-not warnings))))
+
+(ert-deftest claude-code-ide-test-rexel-run-ide ()
+  "Reconnecting types /ide and confirms the choice of Emacs."
+  (let ((sent nil)
+        (delays nil)
+        (claude-code-ide-terminal-backend 'vterm))
+    (with-temp-buffer
+      (cl-letf (((symbol-function 'run-with-timer)
+                 (lambda (delay _repeat fn &rest args)
+                   (push delay delays)
+                   (apply fn args)))
+                ((symbol-function 'ghostel-send-string)
+                 (lambda (string) (push string sent))))
+        (claude-code-ide--rexel-run-ide (current-buffer))))
+    (should (equal (reverse sent) '("/ide" "\r" "\r")))
+    (should (apply #'< (reverse delays)))))
+
+(ert-deftest claude-code-ide-test-rexel-reattach-entry ()
+  "Reattaching gives an instance its old port and shows its block."
+  (let* ((entry (claude-code-ide-tests--rexel-entry 1 :instance-name "work"))
+         (claude-code-ide-rexel-reattach-reconnect t)
+         (buffer (generate-new-buffer "*rex:test*"))
+         (waiter (make-process :name "cci-rexel-reattach" :command '("sleep" "30")
+                               :noquery t))
+         (calls nil)
+         (session nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claude-code-ide--rexel-ensure-tools-server)
+                   (lambda (port) (push (list 'tools port) calls)))
+                  ((symbol-function 'claude-code-ide-mcp-create-session)
+                   (lambda (dir id name port)
+                     (push (list 'create dir id name port) calls)
+                     (claude-code-ide-tests--make-session
+                      dir :session-id id :instance-name name :port port)))
+                  ((symbol-function 'claude-code-ide-mcp-server-session-started) #'ignore)
+                  ((symbol-function 'claude-code-ide-rexel-show-terminal)
+                   (lambda (name sid bid)
+                     (push (list 'show name sid bid) calls)
+                     (cons buffer waiter)))
+                  ((symbol-function 'claude-code-ide--display-buffer-in-side-window)
+                   (lambda (b) (push (list 'display b) calls)))
+                  ((symbol-function 'claude-code-ide--rexel-run-ide)
+                   (lambda (b) (push (list 'run-ide b) calls))))
+          (setq session (claude-code-ide--rexel-reattach-entry entry))
+          (should (eq (claude-code-ide-mcp-session-buffer session) buffer))
+          (should (eq (claude-code-ide-mcp-session-process session) waiter))
+          (should (eq (buffer-local-value 'claude-code-ide--session buffer) session))
+          (should (member '(tools 30000) calls))
+          (should (member '(create "/tmp/proj/" "claude-proj-1" "work" 20001) calls))
+          (should (member '(show "*claude-code[proj]*" "session:1" "block:1") calls))
+          (should (member (list 'display buffer) calls))
+          (should (member (list 'run-ide buffer) calls)))
+      (when (process-live-p waiter) (delete-process waiter))
+      (when (buffer-live-p buffer)
+        (let ((kill-buffer-hook nil)) (kill-buffer buffer)))
+      (claude-code-ide-tests--stop-all-sessions))))
+
+(ert-deftest claude-code-ide-test-rexel-reattach-entry-fails ()
+  "A failed reattach stops the new IDE server and leaves the block alone."
+  (let ((entry (claude-code-ide-tests--rexel-entry 1))
+        (stopped nil)
+        (ended nil))
+    (unwind-protect
+        (cl-letf (((symbol-function 'claude-code-ide--rexel-ensure-tools-server) #'ignore)
+                  ((symbol-function 'claude-code-ide-mcp-create-session)
+                   (lambda (dir id _name port)
+                     (claude-code-ide-tests--make-session dir :session-id id :port port)))
+                  ((symbol-function 'claude-code-ide-mcp-server-session-started) #'ignore)
+                  ((symbol-function 'claude-code-ide-mcp-server-session-ended)
+                   (lambda (id) (setq ended id)))
+                  ((symbol-function 'claude-code-ide-mcp--stop-session)
+                   (lambda (s) (setq stopped (claude-code-ide-mcp-session-session-id s))))
+                  ((symbol-function 'claude-code-ide-rexel-show-terminal)
+                   (lambda (&rest _) (error "No buffer")))
+                  ((symbol-function 'claude-code-ide-rexel--kill-session)
+                   (lambda (&rest _) (error "Must not close the block"))))
+          (should-error (claude-code-ide--rexel-reattach-entry entry))
+          (should (equal stopped "claude-proj-1"))
+          (should (equal ended "claude-proj-1")))
+      (claude-code-ide-tests--stop-all-sessions))))
+
+(ert-deftest claude-code-ide-test-rexel-reattach-command ()
+  "The command reattaches the only orphan, or all of them with ALL."
+  (let ((reattached nil)
+        (orphans nil))
+    (cl-letf (((symbol-function 'claude-code-ide-rexel-available-p) (lambda () t))
+              ((symbol-function 'claude-code-ide--cleanup-dead-sessions) #'ignore)
+              ((symbol-function 'claude-code-ide-rexel-orphans) (lambda (_) orphans))
+              ((symbol-function 'claude-code-ide--rexel-reattach-entry)
+               (lambda (e) (push (plist-get e :session-id) reattached)))
+              ((symbol-function 'completing-read)
+               (lambda (_prompt candidates &rest _) (car (nth 1 candidates)))))
+      (claude-code-ide-rexel-reattach)
+      (should-not reattached)
+      (setq orphans (list (claude-code-ide-tests--rexel-entry 1)))
+      (claude-code-ide-rexel-reattach)
+      (should (equal reattached '("claude-proj-1")))
+      (setq orphans (list (claude-code-ide-tests--rexel-entry 1)
+                          (claude-code-ide-tests--rexel-entry 2))
+            reattached nil)
+      (claude-code-ide-rexel-reattach)
+      (should (equal reattached '("claude-proj-2")))
+      (setq reattached nil)
+      (claude-code-ide-rexel-reattach t)
+      (should (equal reattached '("claude-proj-2" "claude-proj-1"))))))
+
 (provide 'claude-code-ide-tests)
 
 ;; Local Variables:

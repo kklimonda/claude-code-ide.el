@@ -65,6 +65,7 @@
 (require 'claude-code-ide-transient)
 (require 'claude-code-ide-mcp-server)
 (require 'claude-code-ide-emacs-tools)
+(require 'claude-code-ide-rexel)
 
 ;; External variable declarations
 (defvar eat-terminal)
@@ -234,14 +235,18 @@ display-buffer behavior."
 
 (defcustom claude-code-ide-terminal-backend 'vterm
   "Terminal backend to use for Claude Code sessions.
-Can be `vterm', `eat', or `ghostel'.  The vterm backend is the default
-and provides a fully-featured terminal emulator.  The eat backend
-is an alternative terminal emulator that may work better in some
+Can be `vterm', `eat', `ghostel' or `rexel'.  The vterm backend is the
+default and provides a fully-featured terminal emulator.  The eat
+backend is an alternative terminal emulator that may work better in some
 environments.  The ghostel backend is the recommended one: it renders
-Claude Code's TUI with the fewest artifacts (see the README)."
+Claude Code's TUI with the fewest artifacts (see the README).  The rexel
+backend runs Claude Code on this machine's Rex server and shows it in a
+ghostel buffer through rexel, so Claude Code keeps running when Emacs
+exits or crashes."
   :type '(choice (const :tag "vterm" vterm)
                  (const :tag "eat" eat)
-                 (const :tag "ghostel" ghostel))
+                 (const :tag "ghostel" ghostel)
+                 (const :tag "rexel (Rex server)" rexel))
   :group 'claude-code-ide)
 
 (defcustom claude-code-ide-show-backend-recommendation t
@@ -521,8 +526,17 @@ cursor management, and process buffering for superior user experience."
       (user-error "The package ghostel is not installed.  Please install the ghostel package or change `claude-code-ide-terminal-backend' to `vterm' or `eat'"))
     (unless (fboundp 'ghostel-exec)
       (user-error "The installed ghostel package does not provide `ghostel-exec'.  Please update ghostel or change `claude-code-ide-terminal-backend' to `vterm' or `eat'")))
+   ((eq claude-code-ide-terminal-backend 'rexel)
+    (unless (claude-code-ide-rexel-available-p)
+      (user-error "The package rexel is not installed.  Please install the rexel package or change `claude-code-ide-terminal-backend' to `ghostel'")))
    (t
-    (user-error "Invalid terminal backend: %s.  Valid options are 'vterm, 'eat, or 'ghostel" claude-code-ide-terminal-backend))))
+    (user-error "Invalid terminal backend: %s.  Valid options are 'vterm, 'eat, 'ghostel, or 'rexel" claude-code-ide-terminal-backend))))
+
+(defun claude-code-ide--ghostel-terminal-p ()
+  "Return non-nil if the terminal backend shows Claude in a ghostel buffer.
+That is the ghostel backend, and the rexel backend, whose block buffers
+are ghostel buffers."
+  (memq claude-code-ide-terminal-backend '(ghostel rexel)))
 
 (defun claude-code-ide--disable-ghostel-title-tracking ()
   "Disable Ghostel OSC title tracking in the current buffer."
@@ -552,7 +566,7 @@ unless `evil-ghostel-mode' is active in this buffer."
    ((eq claude-code-ide-terminal-backend 'eat)
     (when eat-terminal
       (eat-term-send-string eat-terminal string)))
-   ((eq claude-code-ide-terminal-backend 'ghostel)
+   ((claude-code-ide--ghostel-terminal-p)
     (if (fboundp 'ghostel-send-string)
         (ghostel-send-string string)
       (when-let* ((process (get-buffer-process (current-buffer))))
@@ -568,7 +582,7 @@ unless `evil-ghostel-mode' is active in this buffer."
    ((eq claude-code-ide-terminal-backend 'eat)
     (when eat-terminal
       (eat-term-send-string eat-terminal "\e")))
-   ((eq claude-code-ide-terminal-backend 'ghostel)
+   ((claude-code-ide--ghostel-terminal-p)
     (claude-code-ide--terminal-send-string "\e"))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
@@ -581,7 +595,7 @@ unless `evil-ghostel-mode' is active in this buffer."
    ((eq claude-code-ide-terminal-backend 'eat)
     (when eat-terminal
       (eat-term-send-string eat-terminal "\r")))
-   ((eq claude-code-ide-terminal-backend 'ghostel)
+   ((claude-code-ide--ghostel-terminal-p)
     (claude-code-ide--terminal-send-string "\r"))
    (t
     (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend))))
@@ -590,8 +604,11 @@ unless `evil-ghostel-mode' is active in this buffer."
   "Sync terminal dimensions in BUFFER to match WINDOW size.
 This ensures the terminal process has the correct dimensions after
 the buffer has been displayed in its final window, which may differ
-from the window where it was initially created."
-  (when (and buffer window (buffer-live-p buffer) (window-live-p window))
+from the window where it was initially created.  Under the rexel
+backend this does nothing: rexel sizes a block when a window shows it,
+and the buffer has no terminal process of its own."
+  (when (and buffer window (buffer-live-p buffer) (window-live-p window)
+             (not (eq claude-code-ide-terminal-backend 'rexel)))
     (with-current-buffer buffer
       (when-let* ((proc (get-buffer-process buffer)))
         (let ((height (window-body-height window))
@@ -621,7 +638,7 @@ This function binds:
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
     (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection))
-   ((eq claude-code-ide-terminal-backend 'ghostel)
+   ((claude-code-ide--ghostel-terminal-p)
     (local-set-key (kbd "S-<return>") #'claude-code-ide-insert-newline)
     (local-set-key (kbd "C-<escape>") #'claude-code-ide-send-escape)
     (local-set-key (kbd "C-c C-x") #'claude-code-ide-clear-selection))
@@ -642,7 +659,9 @@ This function binds:
     (eat eat--adjust-process-window-size
          . claude-code-ide--terminal-reflow-filter)
     (ghostel ghostel--adjust-size
-             . claude-code-ide--ghostel-reflow-filter))
+             . claude-code-ide--ghostel-reflow-filter)
+    (rexel ghostel--adjust-size
+           . claude-code-ide--ghostel-reflow-filter))
   "Resize function and `:around' advice per terminal backend.
 Each entry is (BACKEND FUNCTION . ADVICE).  ADVICE is installed on
 FUNCTION when the first Claude Code instance starts and removed when
@@ -1431,6 +1450,21 @@ Signals an error if terminal fails to initialize."
                                (process-sentinel process))
                   (cons buffer process)))))
 
+           ;; rexel backend: Claude runs in a block of this machine's Rex
+           ;; server; the returned process stands in for it
+           ((eq claude-code-ide-terminal-backend 'rexel)
+            (when-let* ((stale-buffer (get-buffer buffer-name)))
+              (when (claude-code-ide--buffer-session stale-buffer)
+                (error "Buffer %s already belongs to a running Claude Code instance"
+                       buffer-name))
+              (kill-buffer stale-buffer))
+            (let* ((result (claude-code-ide-rexel-create-terminal
+                            buffer-name working-dir claude-cmd env-vars session-id))
+                   (buffer (car result)))
+              (setq created-buffer buffer)
+              (claude-code-ide--rexel-setup-buffer buffer)
+              result))
+
            (t
             (error "Unknown terminal backend: %s" claude-code-ide-terminal-backend)))
         ((error quit)
@@ -1441,6 +1475,62 @@ Signals an error if terminal fails to initialize."
                  (kill-buffer-query-functions nil))
              (ignore-errors (kill-buffer created-buffer))))
          (signal (car err) (cdr err)))))))
+
+(defun claude-code-ide--attach-terminal (session buffer process)
+  "Make BUFFER and PROCESS the terminal of SESSION.
+PROCESS is the CLI's process, or what stands in for it; its exit and
+the killing of BUFFER clean up SESSION."
+  (setf (claude-code-ide-mcp-session-buffer session) buffer
+        (claude-code-ide-mcp-session-process session) process)
+  (claude-code-ide-mcp-server-update-session-buffer
+   (claude-code-ide-mcp-session-session-id session) buffer)
+  (with-current-buffer buffer
+    (setq-local claude-code-ide--session session))
+  ;; Install global terminal advice for the first live instance
+  (claude-code-ide--maybe-install-global-advice)
+  ;; Set up process sentinel to clean up when Claude exits.
+  ;; The ghostel backend stashes its native sentinel on the
+  ;; process so we can chain it here — otherwise ghostel's
+  ;; buffer-local timers and focus-change hook never tear down.
+  (let ((prev-sentinel (process-get process 'claude-code-ide--ghostel-sentinel)))
+    (set-process-sentinel process
+                          (lambda (proc event)
+                            (when prev-sentinel
+                              (ignore-errors (funcall prev-sentinel proc event)))
+                            ;; Check for abnormal exit with error code
+                            (when (string-match "exited abnormally with code \\([0-9]+\\)" event)
+                              (let ((exit-code (match-string 1 event)))
+                                (claude-code-ide-debug "Claude process exited with code %s, event: %s"
+                                                       exit-code event)
+                                (message "Claude exited with error code %s" exit-code)))
+                            (when (or (string-match "finished" event)
+                                      (string-match "exited" event)
+                                      (string-match "killed" event)
+                                      (string-match "terminated" event))
+                              (claude-code-ide--cleanup-session session)))))
+  ;; Also add buffer kill hook as a backup.  The buffer-dying
+  ;; flag stops cleanup from nested-killing the buffer while
+  ;; the backend's own kill hooks still have to run on it.
+  (with-current-buffer buffer
+    (add-hook 'kill-buffer-hook
+              (lambda ()
+                (claude-code-ide--cleanup-session session 'buffer-dying))
+              nil t)
+    ;; Set up terminal keybindings
+    (claude-code-ide--setup-terminal-keybindings)
+    ;; Add terminal-specific exit hooks
+    (cond
+     ((eq claude-code-ide-terminal-backend 'vterm)
+      ;; Add vterm exit hook to ensure buffer is killed when process exits
+      ;; vterm runs Claude directly, no shell involved
+      (add-hook 'vterm-exit-functions
+                (lambda (&rest _)
+                  (when (buffer-live-p buffer)
+                    (kill-buffer buffer)))
+                nil t))
+     ((eq claude-code-ide-terminal-backend 'eat)
+      ;; eat uses kill-buffer-on-exit variable
+      (setq-local eat-kill-buffer-on-exit t)))))
 
 (defun claude-code-ide--start-session (&optional continue resume)
   "Start a new Claude Code instance for the current project.
@@ -1497,56 +1587,13 @@ This function handles:
                                       buffer-name working-dir port continue resume session-id))
                  (buffer (car buffer-and-process))
                  (process (cdr buffer-and-process)))
-            (setf (claude-code-ide-mcp-session-buffer session) buffer
-                  (claude-code-ide-mcp-session-process session) process)
-            (claude-code-ide-mcp-server-update-session-buffer session-id buffer)
-            (with-current-buffer buffer
-              (setq-local claude-code-ide--session session))
-            ;; Install global terminal advice for the first live instance
-            (claude-code-ide--maybe-install-global-advice)
-            ;; Set up process sentinel to clean up when Claude exits.
-            ;; The ghostel backend stashes its native sentinel on the
-            ;; process so we can chain it here — otherwise ghostel's
-            ;; buffer-local timers and focus-change hook never tear down.
-            (let ((prev-sentinel (process-get process 'claude-code-ide--ghostel-sentinel)))
-              (set-process-sentinel process
-                                    (lambda (proc event)
-                                      (when prev-sentinel
-                                        (ignore-errors (funcall prev-sentinel proc event)))
-                                      ;; Check for abnormal exit with error code
-                                      (when (string-match "exited abnormally with code \\([0-9]+\\)" event)
-                                        (let ((exit-code (match-string 1 event)))
-                                          (claude-code-ide-debug "Claude process exited with code %s, event: %s"
-                                                                 exit-code event)
-                                          (message "Claude exited with error code %s" exit-code)))
-                                      (when (or (string-match "finished" event)
-                                                (string-match "exited" event)
-                                                (string-match "killed" event)
-                                                (string-match "terminated" event))
-                                        (claude-code-ide--cleanup-session session)))))
-            ;; Also add buffer kill hook as a backup.  The buffer-dying
-            ;; flag stops cleanup from nested-killing the buffer while
-            ;; the backend's own kill hooks still have to run on it.
-            (with-current-buffer buffer
-              (add-hook 'kill-buffer-hook
-                        (lambda ()
-                          (claude-code-ide--cleanup-session session 'buffer-dying))
-                        nil t)
-              ;; Set up terminal keybindings
-              (claude-code-ide--setup-terminal-keybindings)
-              ;; Add terminal-specific exit hooks
-              (cond
-               ((eq claude-code-ide-terminal-backend 'vterm)
-                ;; Add vterm exit hook to ensure buffer is killed when process exits
-                ;; vterm runs Claude directly, no shell involved
-                (add-hook 'vterm-exit-functions
-                          (lambda (&rest _)
-                            (when (buffer-live-p buffer)
-                              (kill-buffer buffer)))
-                          nil t))
-               ((eq claude-code-ide-terminal-backend 'eat)
-                ;; eat uses kill-buffer-on-exit variable
-                (setq-local eat-kill-buffer-on-exit t))))
+            (claude-code-ide--attach-terminal session buffer process)
+            (when (eq claude-code-ide-terminal-backend 'rexel)
+              (claude-code-ide-rexel-record-session
+               process
+               (list :session-id session-id :directory working-dir :port port
+                     :tools-port (claude-code-ide-mcp-server-get-port)
+                     :instance-name instance-name :buffer-name (buffer-name buffer))))
             ;; Stabilization period for terminal layout initialization
             (sleep-for claude-code-ide-terminal-initialization-delay)
             ;; The CLI can die within the stabilization delay (e.g. it
@@ -1594,6 +1641,156 @@ prompts for an optional instance name.  Use `claude-code-ide-toggle',
 to reach running instances."
   (interactive)
   (claude-code-ide--start-session))
+
+;;; Reattaching instances that run in Rex
+
+(defcustom claude-code-ide-rexel-reattach-reconnect t
+  "When non-nil, reconnect reattached instances to Emacs with /ide.
+`claude-code-ide-rexel-reattach' then types /ide into the instance and
+picks Emacs, as Claude Code does not connect again by itself.  Text
+already typed at its prompt gets in the way: leave this nil to run /ide
+yourself."
+  :type 'boolean
+  :group 'claude-code-ide)
+
+(defun claude-code-ide--rexel-setup-buffer (buffer)
+  "Prepare BUFFER, a rexel block buffer, to show a Claude Code instance."
+  (with-current-buffer buffer
+    (claude-code-ide--disable-ghostel-title-tracking)
+    (claude-code-ide--apply-ghostel-evil-escape)))
+
+(defun claude-code-ide--rexel-ensure-tools-server (tools-port)
+  "Have the MCP tools server run on TOOLS-PORT, where an instance expects it.
+Start it there when it does not run.  Warn when it runs on another
+port: the instance's Emacs tools then fail."
+  (when tools-port
+    (let ((port (or (claude-code-ide-mcp-server-get-port)
+                    (let ((claude-code-ide-mcp-server-port
+                           (or claude-code-ide-mcp-server-port tools-port)))
+                      (claude-code-ide-mcp-server-ensure-server)))))
+      (unless (eql port tools-port)
+        (display-warning
+         'claude-code-ide
+         (format "The MCP tools server runs on port %s, but the reattached instance uses port %s: its Emacs tools will fail.  Set `claude-code-ide-mcp-server-port' to keep the port across restarts"
+                 port tools-port))))))
+
+(defun claude-code-ide--rexel-run-ide (buffer)
+  "Run /ide in the instance shown in BUFFER and pick Emacs."
+  (let ((steps (list (cons 0.5 "/ide") (cons 0.5 'return) (cons 1.5 'return)))
+        (delay 0))
+    (dolist (step steps)
+      (setq delay (+ delay (car step)))
+      (run-with-timer
+       delay nil
+       (lambda (keys)
+         (when (buffer-live-p buffer)
+           (with-current-buffer buffer
+             (let ((claude-code-ide-terminal-backend 'rexel))
+               (if (eq keys 'return)
+                   (claude-code-ide--terminal-send-return)
+                 (claude-code-ide--terminal-send-string keys))))))
+       (cdr step)))))
+
+(defun claude-code-ide--rexel-entry-name (entry)
+  "Return the user-facing name of the recorded instance ENTRY."
+  (let ((project (file-name-nondirectory
+                  (directory-file-name (plist-get entry :directory))))
+        (name (plist-get entry :instance-name)))
+    (if name (format "%s:%s" project name) project)))
+
+(defun claude-code-ide--rexel-reattach-entry (entry)
+  "Connect Emacs again to the instance recorded in ENTRY and return its session.
+ENTRY is a plist from `claude-code-ide-rexel-orphans'.  The instance
+gets its IDE server back on its old port and its block is shown in its
+terminal buffer."
+  (let* ((claude-code-ide-terminal-backend 'rexel)
+         (session-id (plist-get entry :session-id))
+         (working-dir (plist-get entry :directory))
+         (instance-name (plist-get entry :instance-name))
+         (buffer-name (let* ((base (or (plist-get entry :buffer-name)
+                                       (claude-code-ide--instance-buffer-name
+                                        working-dir instance-name)))
+                             (existing (get-buffer base)))
+                        (if (and existing (claude-code-ide--buffer-session existing))
+                            (generate-new-buffer-name base)
+                          base)))
+         (session nil)
+         (registered nil))
+    (claude-code-ide--rexel-ensure-tools-server (plist-get entry :tools-port))
+    (condition-case err
+        (progn
+          (setq session (claude-code-ide-mcp-create-session
+                         working-dir session-id instance-name (plist-get entry :port)))
+          (setf (claude-code-ide-mcp-session-window-slot session)
+                (claude-code-ide--assign-window-slot working-dir))
+          (claude-code-ide-mcp-server-session-started session-id working-dir nil)
+          (setq registered t)
+          (let* ((buffer-and-process (claude-code-ide-rexel-show-terminal
+                                      buffer-name (plist-get entry :rex-session)
+                                      (plist-get entry :rex-block)))
+                 (buffer (car buffer-and-process)))
+            (claude-code-ide--rexel-setup-buffer buffer)
+            (claude-code-ide--attach-terminal session buffer (cdr buffer-and-process))
+            (claude-code-ide--display-buffer-in-side-window buffer)
+            (when claude-code-ide-rexel-reattach-reconnect
+              (claude-code-ide--rexel-run-ide buffer))
+            (claude-code-ide-log "Claude Code reattached in %s with MCP on port %d"
+                                 (claude-code-ide--session-display-name session)
+                                 (claude-code-ide-mcp-session-port session))
+            session))
+      ((error quit)
+       ;; Tear down only what Emacs made: the cleanup kills the buffer
+       ;; with its hooks disabled, so the block and the CLI keep running
+       (unless (and session (claude-code-ide-mcp-session-cleanup-done session))
+         (if (and session (claude-code-ide-mcp-session-buffer session))
+             (claude-code-ide--cleanup-session session)
+           (when registered
+             (claude-code-ide-mcp-server-session-ended session-id))
+           (when session
+             (claude-code-ide-mcp--stop-session session))))
+       (signal (car err) (cdr err))))))
+
+;;;###autoload
+(defun claude-code-ide-rexel-reattach (&optional all)
+  "Connect Emacs again to a Claude Code instance that runs in Rex.
+Instances of the rexel backend keep running when Emacs exits or
+crashes.  This finds those Emacs no longer runs, asks which one to
+reattach when there are several, gives it back its IDE connection and
+shows it.  With prefix argument ALL, reattach all of them."
+  (interactive "P")
+  (unless (claude-code-ide-rexel-available-p)
+    (user-error "The package rexel is not installed"))
+  (claude-code-ide--cleanup-dead-sessions)
+  (let ((orphans (claude-code-ide-rexel-orphans
+                  (hash-table-keys claude-code-ide-mcp--sessions))))
+    (cond
+     ((null orphans)
+      (message "No Claude Code instances in Rex to reattach"))
+     ((or all (null (cdr orphans)))
+      (let ((failed 0))
+        (dolist (entry orphans)
+          (condition-case err
+              (claude-code-ide--rexel-reattach-entry entry)
+            (error
+             (cl-incf failed)
+             (message "Cannot reattach %s: %s"
+                      (claude-code-ide--rexel-entry-name entry)
+                      (error-message-string err)))))
+        (when (> failed 0)
+          (user-error "%d of %d instances could not be reattached, see *Messages*"
+                      failed (length orphans)))))
+     (t
+      (let* ((candidates
+              (mapcar (lambda (entry)
+                        (cons (format "%s  %s  (started %s, port %s)"
+                                      (claude-code-ide--rexel-entry-name entry)
+                                      (abbreviate-file-name (plist-get entry :directory))
+                                      (plist-get entry :started)
+                                      (plist-get entry :port))
+                              entry))
+                      orphans))
+             (choice (completing-read "Reattach instance: " candidates nil t)))
+        (claude-code-ide--rexel-reattach-entry (cdr (assoc choice candidates))))))))
 
 ;;;###autoload
 (defun claude-code-ide-resume ()
