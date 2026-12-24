@@ -66,6 +66,7 @@
 (require 'claude-code-ide-mcp-server)
 (require 'claude-code-ide-emacs-tools)
 (require 'claude-code-ide-rexel)
+(require 'claude-code-ide-tmux)
 
 ;; External variable declarations
 (defvar eat-terminal)
@@ -235,18 +236,20 @@ display-buffer behavior."
 
 (defcustom claude-code-ide-terminal-backend 'vterm
   "Terminal backend to use for Claude Code sessions.
-Can be `vterm', `eat', `ghostel' or `rexel'.  The vterm backend is the
+Can be `vterm', `eat', `ghostel', `rexel' or `tmux'.  The vterm backend is the
 default and provides a fully-featured terminal emulator.  The eat
 backend is an alternative terminal emulator that may work better in some
 environments.  The ghostel backend is the recommended one: it renders
 Claude Code's TUI with the fewest artifacts (see the README).  The rexel
 backend runs Claude Code on this machine's Rex server and shows it in a
 ghostel buffer through rexel, so Claude Code keeps running when Emacs
-exits or crashes."
+exits or crashes.  The tmux backend does the same with tmux and
+ghostel-tmux."
   :type '(choice (const :tag "vterm" vterm)
                  (const :tag "eat" eat)
                  (const :tag "ghostel" ghostel)
-                 (const :tag "rexel (Rex server)" rexel))
+                 (const :tag "rexel (Rex server)" rexel)
+                 (const :tag "tmux (through ghostel-tmux)" tmux))
   :group 'claude-code-ide)
 
 (defcustom claude-code-ide-show-backend-recommendation t
@@ -529,14 +532,17 @@ cursor management, and process buffering for superior user experience."
    ((eq claude-code-ide-terminal-backend 'rexel)
     (unless (claude-code-ide-rexel-available-p)
       (user-error "The package rexel is not installed.  Please install the rexel package or change `claude-code-ide-terminal-backend' to `ghostel'")))
+   ((eq claude-code-ide-terminal-backend 'tmux)
+    (unless (claude-code-ide-tmux-available-p)
+      (user-error "The package ghostel-tmux is not installed.  Please install the ghostel-tmux package or change `claude-code-ide-terminal-backend' to `ghostel'")))
    (t
-    (user-error "Invalid terminal backend: %s.  Valid options are 'vterm, 'eat, 'ghostel, or 'rexel" claude-code-ide-terminal-backend))))
+    (user-error "Invalid terminal backend: %s.  Valid options are 'vterm, 'eat, 'ghostel, 'rexel, or 'tmux" claude-code-ide-terminal-backend))))
 
 (defun claude-code-ide--ghostel-terminal-p ()
   "Return non-nil if the terminal backend shows Claude in a ghostel buffer.
-That is the ghostel backend, and the rexel backend, whose block buffers
-are ghostel buffers."
-  (memq claude-code-ide-terminal-backend '(ghostel rexel)))
+That is the ghostel backend, and the rexel and tmux backends, whose
+buffers are ghostel buffers."
+  (memq claude-code-ide-terminal-backend '(ghostel rexel tmux)))
 
 (defun claude-code-ide--disable-ghostel-title-tracking ()
   "Disable Ghostel OSC title tracking in the current buffer."
@@ -605,10 +611,11 @@ unless `evil-ghostel-mode' is active in this buffer."
 This ensures the terminal process has the correct dimensions after
 the buffer has been displayed in its final window, which may differ
 from the window where it was initially created.  Under the rexel
-backend this does nothing: rexel sizes a block when a window shows it,
-and the buffer has no terminal process of its own."
+and tmux backends this does nothing: rexel and ghostel-tmux size the
+terminal when a window shows it, and the buffer has no terminal process
+of its own."
   (when (and buffer window (buffer-live-p buffer) (window-live-p window)
-             (not (eq claude-code-ide-terminal-backend 'rexel)))
+             (not (memq claude-code-ide-terminal-backend '(rexel tmux))))
     (with-current-buffer buffer
       (when-let* ((proc (get-buffer-process buffer)))
         (let ((height (window-body-height window))
@@ -661,7 +668,9 @@ This function binds:
     (ghostel ghostel--adjust-size
              . claude-code-ide--ghostel-reflow-filter)
     (rexel ghostel--adjust-size
-           . claude-code-ide--ghostel-reflow-filter))
+           . claude-code-ide--ghostel-reflow-filter)
+    (tmux ghostel--adjust-size
+          . claude-code-ide--ghostel-reflow-filter))
   "Resize function and `:around' advice per terminal backend.
 Each entry is (BACKEND FUNCTION . ADVICE).  ADVICE is installed on
 FUNCTION when the first Claude Code instance starts and removed when
@@ -1151,6 +1160,8 @@ hook signals wrong-type-argument that way)."
     ;; Kill this session's own terminal buffer.  Never a name lookup: the
     ;; canonical name could resolve to a sibling instance's buffer.
     (let ((buffer (claude-code-ide-mcp-session-buffer session)))
+      ;; The tmux backend's CLI outlives its buffer and stand-in process
+      (claude-code-ide-tmux-terminate (claude-code-ide-mcp-session-process session))
       (when (and buffer (buffer-live-p buffer) (not buffer-dying))
         (let ((kill-buffer-hook nil) ; Disable hooks to prevent recursion
               (kill-buffer-query-functions nil)) ; Don't ask for confirmation
@@ -1450,19 +1461,22 @@ Signals an error if terminal fails to initialize."
                                (process-sentinel process))
                   (cons buffer process)))))
 
-           ;; rexel backend: Claude runs in a block of this machine's Rex
-           ;; server; the returned process stands in for it
-           ((eq claude-code-ide-terminal-backend 'rexel)
+           ;; rexel and tmux backends: Claude runs in a block of this
+           ;; machine's Rex server, or in tmux; the returned process stands
+           ;; in for it
+           ((memq claude-code-ide-terminal-backend '(rexel tmux))
             (when-let* ((stale-buffer (get-buffer buffer-name)))
               (when (claude-code-ide--buffer-session stale-buffer)
                 (error "Buffer %s already belongs to a running Claude Code instance"
                        buffer-name))
               (kill-buffer stale-buffer))
-            (let* ((result (claude-code-ide-rexel-create-terminal
-                            buffer-name working-dir claude-cmd env-vars session-id))
+            (let* ((result (funcall (if (eq claude-code-ide-terminal-backend 'tmux)
+                                        #'claude-code-ide-tmux-create-terminal
+                                      #'claude-code-ide-rexel-create-terminal)
+                                    buffer-name working-dir claude-cmd env-vars session-id))
                    (buffer (car result)))
               (setq created-buffer buffer)
-              (claude-code-ide--rexel-setup-buffer buffer)
+              (claude-code-ide--setup-ghostel-client-buffer buffer)
               result))
 
            (t
@@ -1588,8 +1602,11 @@ This function handles:
                  (buffer (car buffer-and-process))
                  (process (cdr buffer-and-process)))
             (claude-code-ide--attach-terminal session buffer process)
-            (when (eq claude-code-ide-terminal-backend 'rexel)
-              (claude-code-ide-rexel-record-session
+            (when (memq claude-code-ide-terminal-backend '(rexel tmux))
+              (funcall
+               (if (eq claude-code-ide-terminal-backend 'tmux)
+                   #'claude-code-ide-tmux-record-session
+                 #'claude-code-ide-rexel-record-session)
                process
                (list :session-id session-id :directory working-dir :port port
                      :tools-port (claude-code-ide-mcp-server-get-port)
@@ -1642,24 +1659,27 @@ to reach running instances."
   (interactive)
   (claude-code-ide--start-session))
 
-;;; Reattaching instances that run in Rex
+;;; Reattaching instances that run in Rex or tmux
 
-(defcustom claude-code-ide-rexel-reattach-reconnect t
+(define-obsolete-variable-alias 'claude-code-ide-rexel-reattach-reconnect
+  'claude-code-ide-reattach-reconnect "0.3.1")
+
+(defcustom claude-code-ide-reattach-reconnect t
   "When non-nil, reconnect reattached instances to Emacs with /ide.
-`claude-code-ide-rexel-reattach' then types /ide into the instance and
-picks Emacs, as Claude Code does not connect again by itself.  Text
-already typed at its prompt gets in the way: leave this nil to run /ide
-yourself."
+`claude-code-ide-rexel-reattach' and `claude-code-ide-tmux-reattach'
+then type /ide into the instance and pick Emacs, as Claude Code does not
+connect again by itself.  Text already typed at its prompt gets in the
+way: leave this nil to run /ide yourself."
   :type 'boolean
   :group 'claude-code-ide)
 
-(defun claude-code-ide--rexel-setup-buffer (buffer)
-  "Prepare BUFFER, a rexel block buffer, to show a Claude Code instance."
+(defun claude-code-ide--setup-ghostel-client-buffer (buffer)
+  "Prepare BUFFER, a buffer of rexel or ghostel-tmux, to show a Claude Code instance."
   (with-current-buffer buffer
     (claude-code-ide--disable-ghostel-title-tracking)
     (claude-code-ide--apply-ghostel-evil-escape)))
 
-(defun claude-code-ide--rexel-ensure-tools-server (tools-port)
+(defun claude-code-ide--reattach-tools-server (tools-port)
   "Have the MCP tools server run on TOOLS-PORT, where an instance expects it.
 Start it there when it does not run.  Warn when it runs on another
 port: the instance's Emacs tools then fail."
@@ -1674,7 +1694,7 @@ port: the instance's Emacs tools then fail."
          (format "The MCP tools server runs on port %s, but the reattached instance uses port %s: its Emacs tools will fail.  Set `claude-code-ide-mcp-server-port' to keep the port across restarts"
                  port tools-port))))))
 
-(defun claude-code-ide--rexel-run-ide (buffer)
+(defun claude-code-ide--reattach-run-ide (buffer)
   "Run /ide in the instance shown in BUFFER and pick Emacs."
   (let ((steps (list (cons 0.5 "/ide") (cons 0.5 'return) (cons 1.5 'return)))
         (delay 0))
@@ -1685,25 +1705,26 @@ port: the instance's Emacs tools then fail."
        (lambda (keys)
          (when (buffer-live-p buffer)
            (with-current-buffer buffer
-             (let ((claude-code-ide-terminal-backend 'rexel))
+             (let ((claude-code-ide-terminal-backend 'ghostel))
                (if (eq keys 'return)
                    (claude-code-ide--terminal-send-return)
                  (claude-code-ide--terminal-send-string keys))))))
        (cdr step)))))
 
-(defun claude-code-ide--rexel-entry-name (entry)
+(defun claude-code-ide--reattach-entry-name (entry)
   "Return the user-facing name of the recorded instance ENTRY."
   (let ((project (file-name-nondirectory
                   (directory-file-name (plist-get entry :directory))))
         (name (plist-get entry :instance-name)))
     (if name (format "%s:%s" project name) project)))
 
-(defun claude-code-ide--rexel-reattach-entry (entry)
+(defun claude-code-ide--reattach-entry (entry backend)
   "Connect Emacs again to the instance recorded in ENTRY and return its session.
-ENTRY is a plist from `claude-code-ide-rexel-orphans'.  The instance
-gets its IDE server back on its old port and its block is shown in its
+BACKEND is `rexel' or `tmux', and ENTRY a plist from
+`claude-code-ide-rexel-orphans' or `claude-code-ide-tmux-orphans'.  The
+instance gets its IDE server back on its old port and is shown in its
 terminal buffer."
-  (let* ((claude-code-ide-terminal-backend 'rexel)
+  (let* ((claude-code-ide-terminal-backend backend)
          (session-id (plist-get entry :session-id))
          (working-dir (plist-get entry :directory))
          (instance-name (plist-get entry :instance-name))
@@ -1716,7 +1737,7 @@ terminal buffer."
                           base)))
          (session nil)
          (registered nil))
-    (claude-code-ide--rexel-ensure-tools-server (plist-get entry :tools-port))
+    (claude-code-ide--reattach-tools-server (plist-get entry :tools-port))
     (condition-case err
         (progn
           (setq session (claude-code-ide-mcp-create-session
@@ -1725,15 +1746,20 @@ terminal buffer."
                 (claude-code-ide--assign-window-slot working-dir))
           (claude-code-ide-mcp-server-session-started session-id working-dir nil)
           (setq registered t)
-          (let* ((buffer-and-process (claude-code-ide-rexel-show-terminal
-                                      buffer-name (plist-get entry :rex-session)
-                                      (plist-get entry :rex-block)))
+          (let* ((buffer-and-process
+                  (if (eq backend 'tmux)
+                      (claude-code-ide-tmux-show-terminal
+                       buffer-name (plist-get entry :tmux-session)
+                       (plist-get entry :tmux-pane) (plist-get entry :tmux-pid))
+                    (claude-code-ide-rexel-show-terminal
+                     buffer-name (plist-get entry :rex-session)
+                     (plist-get entry :rex-block))))
                  (buffer (car buffer-and-process)))
-            (claude-code-ide--rexel-setup-buffer buffer)
+            (claude-code-ide--setup-ghostel-client-buffer buffer)
             (claude-code-ide--attach-terminal session buffer (cdr buffer-and-process))
             (claude-code-ide--display-buffer-in-side-window buffer)
-            (when claude-code-ide-rexel-reattach-reconnect
-              (claude-code-ide--rexel-run-ide buffer))
+            (when claude-code-ide-reattach-reconnect
+              (claude-code-ide--reattach-run-ide buffer))
             (claude-code-ide-log "Claude Code reattached in %s with MCP on port %d"
                                  (claude-code-ide--session-display-name session)
                                  (claude-code-ide-mcp-session-port session))
@@ -1741,6 +1767,8 @@ terminal buffer."
       ((error quit)
        ;; Tear down only what Emacs made: the cleanup kills the buffer
        ;; with its hooks disabled, so the block and the CLI keep running
+       (when session
+         (claude-code-ide-tmux-keep (claude-code-ide-mcp-session-process session)))
        (unless (and session (claude-code-ide-mcp-session-cleanup-done session))
          (if (and session (claude-code-ide-mcp-session-buffer session))
              (claude-code-ide--cleanup-session session)
@@ -1749,6 +1777,45 @@ terminal buffer."
            (when session
              (claude-code-ide-mcp--stop-session session))))
        (signal (car err) (cdr err))))))
+
+(defun claude-code-ide--reattach (backend all)
+  "Reattach an instance of BACKEND that Emacs no longer runs.
+BACKEND is `rexel' or `tmux'.  Ask which one when there are several, or
+reattach all of them when ALL is non-nil."
+  (claude-code-ide--cleanup-dead-sessions)
+  (let ((orphans (funcall (if (eq backend 'tmux)
+                              #'claude-code-ide-tmux-orphans
+                            #'claude-code-ide-rexel-orphans)
+                          (hash-table-keys claude-code-ide-mcp--sessions))))
+    (cond
+     ((null orphans)
+      (message "No Claude Code instances in %s to reattach"
+               (if (eq backend 'tmux) "tmux" "Rex")))
+     ((or all (null (cdr orphans)))
+      (let ((failed 0))
+        (dolist (entry orphans)
+          (condition-case err
+              (claude-code-ide--reattach-entry entry backend)
+            (error
+             (cl-incf failed)
+             (message "Cannot reattach %s: %s"
+                      (claude-code-ide--reattach-entry-name entry)
+                      (error-message-string err)))))
+        (when (> failed 0)
+          (user-error "%d of %d instances could not be reattached, see *Messages*"
+                      failed (length orphans)))))
+     (t
+      (let* ((candidates
+              (mapcar (lambda (entry)
+                        (cons (format "%s  %s  (started %s, port %s)"
+                                      (claude-code-ide--reattach-entry-name entry)
+                                      (abbreviate-file-name (plist-get entry :directory))
+                                      (plist-get entry :started)
+                                      (plist-get entry :port))
+                              entry))
+                      orphans))
+             (choice (completing-read "Reattach instance: " candidates nil t)))
+        (claude-code-ide--reattach-entry (cdr (assoc choice candidates)) backend))))))
 
 ;;;###autoload
 (defun claude-code-ide-rexel-reattach (&optional all)
@@ -1760,37 +1827,19 @@ shows it.  With prefix argument ALL, reattach all of them."
   (interactive "P")
   (unless (claude-code-ide-rexel-available-p)
     (user-error "The package rexel is not installed"))
-  (claude-code-ide--cleanup-dead-sessions)
-  (let ((orphans (claude-code-ide-rexel-orphans
-                  (hash-table-keys claude-code-ide-mcp--sessions))))
-    (cond
-     ((null orphans)
-      (message "No Claude Code instances in Rex to reattach"))
-     ((or all (null (cdr orphans)))
-      (let ((failed 0))
-        (dolist (entry orphans)
-          (condition-case err
-              (claude-code-ide--rexel-reattach-entry entry)
-            (error
-             (cl-incf failed)
-             (message "Cannot reattach %s: %s"
-                      (claude-code-ide--rexel-entry-name entry)
-                      (error-message-string err)))))
-        (when (> failed 0)
-          (user-error "%d of %d instances could not be reattached, see *Messages*"
-                      failed (length orphans)))))
-     (t
-      (let* ((candidates
-              (mapcar (lambda (entry)
-                        (cons (format "%s  %s  (started %s, port %s)"
-                                      (claude-code-ide--rexel-entry-name entry)
-                                      (abbreviate-file-name (plist-get entry :directory))
-                                      (plist-get entry :started)
-                                      (plist-get entry :port))
-                              entry))
-                      orphans))
-             (choice (completing-read "Reattach instance: " candidates nil t)))
-        (claude-code-ide--rexel-reattach-entry (cdr (assoc choice candidates))))))))
+  (claude-code-ide--reattach 'rexel all))
+
+;;;###autoload
+(defun claude-code-ide-tmux-reattach (&optional all)
+  "Connect Emacs again to a Claude Code instance that runs in tmux.
+Instances of the tmux backend keep running when Emacs exits or
+crashes.  This finds those Emacs no longer runs, asks which one to
+reattach when there are several, gives it back its IDE connection and
+shows it.  With prefix argument ALL, reattach all of them."
+  (interactive "P")
+  (unless (claude-code-ide-tmux-available-p)
+    (user-error "The package ghostel-tmux is not installed"))
+  (claude-code-ide--reattach 'tmux all))
 
 ;;;###autoload
 (defun claude-code-ide-resume ()

@@ -20,6 +20,7 @@ This package integrates Claude Code CLI with Emacs via WebSocket and the Model C
 - `claude-code-ide-diagnostics.el` - Flycheck integration
 - `claude-code-ide-transient.el` - Transient menu interface
 - `claude-code-ide-rexel.el` - rexel backend: Claude Code in a Rex server block, reattaching after Emacs restarts
+- `claude-code-ide-tmux.el` - tmux backend: Claude Code in a tmux session shown by ghostel-tmux, reattaching after Emacs restarts
 - `claude-code-ide-debug.el` - Debug logging utilities
 - `claude-code-ide-tests.el` - ERT test suite with mocks
 

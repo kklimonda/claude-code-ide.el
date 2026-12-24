@@ -299,6 +299,8 @@ To switch to another backend:
 
 The =eat= backend is a pure Elisp terminal emulator that may work better in some environments where =vterm= compilation is problematic. The =ghostel= backend uses Ghostel's terminal integration and requires a version that provides =ghostel-exec=. All backends provide full terminal functionality including color support and special key handling.
 
+The =tmux= backend runs each Claude Code instance in a tmux session of its own and shows it in a =ghostel= buffer through [[https://github.com/dakra/ghostel-tmux][ghostel-tmux]], so Claude Code keeps running when Emacs exits or crashes. It needs tmux and the =ghostel-tmux= package. =M-x claude-code-ide-tmux-detach= leaves an instance running without Emacs, =M-x claude-code-ide-tmux-reattach= connects Emacs to it again, and stopping an instance or killing its buffer ends it. The instances use a tmux server of their own: =tmux -L claude-code-ide attach= shows them in any terminal.
+
 **** Inline Renderer (Recommended)
 
 Claude Code can render its interface either inline or in fullscreen mode, the latter drawing on the terminal's alternate screen buffer the way =vim= or =htop= do. Inside Emacs — especially with the recommended =ghostel= backend — the inline renderer is the better choice: the transcript lives in the terminal buffer as ordinary text, so you can scroll through the whole conversation and search it with isearch (=C-s= / =C-r=) like in any other buffer. With fullscreen rendering, only the currently visible screen exists in the buffer, and scrolling and searching have to go through Claude Code's own transcript view.

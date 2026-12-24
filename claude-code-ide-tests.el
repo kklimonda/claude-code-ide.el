@@ -5169,24 +5169,24 @@ Binds `calls', an alist of what was called, newest first."
               ((symbol-function 'display-warning)
                (lambda (_type message &rest _) (push message warnings))))
       (let ((claude-code-ide-mcp-server-port nil))
-        (claude-code-ide--rexel-ensure-tools-server 30000)
+        (claude-code-ide--reattach-tools-server 30000)
         (should (eq bound 30000))
         (should-not warnings))
       ;; A pinned port wins
       (let ((claude-code-ide-mcp-server-port 31000))
-        (claude-code-ide--rexel-ensure-tools-server 30000)
+        (claude-code-ide--reattach-tools-server 30000)
         (should (eq bound 31000))
         (should (= 1 (length warnings))))
       (setq running 30000 bound nil warnings nil)
-      (claude-code-ide--rexel-ensure-tools-server 30000)
+      (claude-code-ide--reattach-tools-server 30000)
       (should-not bound)
       (should-not warnings)
       (setq running 32000)
-      (claude-code-ide--rexel-ensure-tools-server 30000)
+      (claude-code-ide--reattach-tools-server 30000)
       (should (string-match-p "32000" (car warnings)))
       ;; No recorded port: nothing to do
       (setq warnings nil)
-      (claude-code-ide--rexel-ensure-tools-server nil)
+      (claude-code-ide--reattach-tools-server nil)
       (should-not warnings))))
 
 (ert-deftest claude-code-ide-test-rexel-run-ide ()
@@ -5201,21 +5201,21 @@ Binds `calls', an alist of what was called, newest first."
                    (apply fn args)))
                 ((symbol-function 'ghostel-send-string)
                  (lambda (string) (push string sent))))
-        (claude-code-ide--rexel-run-ide (current-buffer))))
+        (claude-code-ide--reattach-run-ide (current-buffer))))
     (should (equal (reverse sent) '("/ide" "\r" "\r")))
     (should (apply #'< (reverse delays)))))
 
 (ert-deftest claude-code-ide-test-rexel-reattach-entry ()
   "Reattaching gives an instance its old port and shows its block."
   (let* ((entry (claude-code-ide-tests--rexel-entry 1 :instance-name "work"))
-         (claude-code-ide-rexel-reattach-reconnect t)
+         (claude-code-ide-reattach-reconnect t)
          (buffer (generate-new-buffer "*rex:test*"))
          (waiter (make-process :name "cci-rexel-reattach" :command '("sleep" "30")
                                :noquery t))
          (calls nil)
          (session nil))
     (unwind-protect
-        (cl-letf (((symbol-function 'claude-code-ide--rexel-ensure-tools-server)
+        (cl-letf (((symbol-function 'claude-code-ide--reattach-tools-server)
                    (lambda (port) (push (list 'tools port) calls)))
                   ((symbol-function 'claude-code-ide-mcp-create-session)
                    (lambda (dir id name port)
@@ -5229,9 +5229,9 @@ Binds `calls', an alist of what was called, newest first."
                      (cons buffer waiter)))
                   ((symbol-function 'claude-code-ide--display-buffer-in-side-window)
                    (lambda (b) (push (list 'display b) calls)))
-                  ((symbol-function 'claude-code-ide--rexel-run-ide)
+                  ((symbol-function 'claude-code-ide--reattach-run-ide)
                    (lambda (b) (push (list 'run-ide b) calls))))
-          (setq session (claude-code-ide--rexel-reattach-entry entry))
+          (setq session (claude-code-ide--reattach-entry entry 'rexel))
           (should (eq (claude-code-ide-mcp-session-buffer session) buffer))
           (should (eq (claude-code-ide-mcp-session-process session) waiter))
           (should (eq (buffer-local-value 'claude-code-ide--session buffer) session))
@@ -5251,7 +5251,7 @@ Binds `calls', an alist of what was called, newest first."
         (stopped nil)
         (ended nil))
     (unwind-protect
-        (cl-letf (((symbol-function 'claude-code-ide--rexel-ensure-tools-server) #'ignore)
+        (cl-letf (((symbol-function 'claude-code-ide--reattach-tools-server) #'ignore)
                   ((symbol-function 'claude-code-ide-mcp-create-session)
                    (lambda (dir id _name port)
                      (claude-code-ide-tests--make-session dir :session-id id :port port)))
@@ -5264,7 +5264,7 @@ Binds `calls', an alist of what was called, newest first."
                    (lambda (&rest _) (error "No buffer")))
                   ((symbol-function 'claude-code-ide-rexel--kill-session)
                    (lambda (&rest _) (error "Must not close the block"))))
-          (should-error (claude-code-ide--rexel-reattach-entry entry))
+          (should-error (claude-code-ide--reattach-entry entry 'rexel))
           (should (equal stopped "claude-proj-1"))
           (should (equal ended "claude-proj-1")))
       (claude-code-ide-tests--stop-all-sessions))))
@@ -5276,8 +5276,8 @@ Binds `calls', an alist of what was called, newest first."
     (cl-letf (((symbol-function 'claude-code-ide-rexel-available-p) (lambda () t))
               ((symbol-function 'claude-code-ide--cleanup-dead-sessions) #'ignore)
               ((symbol-function 'claude-code-ide-rexel-orphans) (lambda (_) orphans))
-              ((symbol-function 'claude-code-ide--rexel-reattach-entry)
-               (lambda (e) (push (plist-get e :session-id) reattached)))
+              ((symbol-function 'claude-code-ide--reattach-entry)
+               (lambda (e _backend) (push (plist-get e :session-id) reattached)))
               ((symbol-function 'completing-read)
                (lambda (_prompt candidates &rest _) (car (nth 1 candidates)))))
       (claude-code-ide-rexel-reattach)
@@ -5293,6 +5293,201 @@ Binds `calls', an alist of what was called, newest first."
       (setq reattached nil)
       (claude-code-ide-rexel-reattach t)
       (should (equal reattached '("claude-proj-2" "claude-proj-1"))))))
+
+;;; Tmux backend tests
+
+(defvar ghostel-tmux-detach-hook)
+
+(defmacro claude-code-ide-tests--with-tmux-mocks (spec &rest body)
+  "Run BODY with the tmux backend's external calls mocked.
+SPEC is a plist: :show-buffer non-nil to give the pane a buffer, and
+:output, what tmux prints (nil: it fails).
+Binds `calls', a list of what was called, newest first."
+  (declare (indent 1))
+  `(let* ((calls nil)
+          (spec (list ,@spec))
+          (ghostel-tmux-detach-hook nil)
+          (controller (generate-new-buffer " *cci-tmux-controller*"))
+          (pane (generate-new-buffer "*tmux:pane*")))
+     (cl-letf (((symbol-function 'claude-code-ide-tmux-available-p) (lambda () t))
+               ((symbol-function 'claude-code-ide-tmux--run)
+                (lambda (&rest args)
+                  (push args calls)
+                  (or (plist-get spec :output) (error "Command tmux failed"))))
+               ((symbol-function 'ghostel-tmux-attach)
+                (lambda (name socket no-display)
+                  (push (list 'attach name socket no-display) calls)
+                  controller))
+               ((symbol-function 'ghostel-tmux-detach)
+                (lambda (&optional _keep buffer) (push (list 'detach buffer) calls)))
+               ((symbol-function 'ghostel-tmux-controller) (lambda (&rest _) controller))
+               ((symbol-function 'ghostel-tmux-pane-buffer)
+                (lambda (id _controller)
+                  (and (plist-get spec :show-buffer) (equal id "%3") pane)))
+               ((symbol-function 'claude-code-ide-tmux--start-waiter)
+                (lambda (pid)
+                  (push (list 'start-waiter pid) calls)
+                  (make-process :name "mock-tmux-wait" :command '("sleep" "30")
+                                :noquery t))))
+       (unwind-protect
+           (progn ,@body)
+         (dolist (buffer (list controller pane))
+           (when (buffer-live-p buffer) (kill-buffer buffer)))
+         (dolist (proc (process-list))
+           (when (string-prefix-p "mock-tmux-wait" (process-name proc))
+             (delete-process proc)))))))
+
+(ert-deftest claude-code-ide-test-tmux-new-args ()
+  "The session carries its name, directory, environment and command."
+  (let* ((args (claude-code-ide-tmux--new-args
+                "claude-proj-1" "/tmp/proj" '("A=1 2") "claude -c"))
+         (new (member "new-session" args)))
+    (should (equal (cadr (member "-s" new)) "claude-proj-1"))
+    (should (equal (cadr (member "-c" new)) "/tmp/proj"))
+    (should (string-suffix-p "export A=1\\ 2; claude -c" (car (last args))))
+    ;; The history limit applies to panes made after it is set
+    (should (member "new-session" (member "history-limit" args)))))
+
+(ert-deftest claude-code-ide-test-tmux-names-and-panes ()
+  "Session names hold no target separators; pane output is parsed."
+  (should (equal (claude-code-ide-tmux--session-name "claude-a.b:c d-1")
+                 "claude-a_b_c_d-1"))
+  (should (equal (claude-code-ide-tmux--parse-pane "%3 4711") '("%3" . 4711)))
+  (should-error (claude-code-ide-tmux--parse-pane "no server")))
+
+(ert-deftest claude-code-ide-test-tmux-create-terminal ()
+  "A new instance gets its pane's buffer, without prefix key and tab line."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer t)
+   (let* ((result (claude-code-ide-tmux-create-terminal
+                   "*claude-code[proj]*" "/tmp/proj" "claude" nil "claude-proj-1"))
+          (buffer (car result)))
+     (should (eq buffer pane))
+     (should (equal (buffer-name buffer) "*claude-code[proj]*"))
+     (should (member (list 'attach "claude-proj-1" claude-code-ide-tmux-socket t) calls))
+     (should (member '(start-waiter 4711) calls))
+     (with-current-buffer buffer
+       (should (eq claude-code-ide-tmux--waiter (cdr result)))
+       (should (assq 'ghostel-tmux-pane-mode minor-mode-overriding-map-alist))
+       (should (local-variable-p 'tab-line-format))
+       (should-not tab-line-format)))))
+
+(ert-deftest claude-code-ide-test-tmux-create-terminal-no-buffer ()
+  "Without a pane buffer in time, the session is ended."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer nil)
+   (let ((claude-code-ide-tmux-attach-timeout 0.1))
+     (should-error (claude-code-ide-tmux-create-terminal
+                    "*claude-code[proj]*" "/tmp/proj" "claude" nil "claude-proj-1"))
+     (should (member '("kill-session" "-t" "=claude-proj-1") calls))
+     (should (member (list 'detach controller) calls))
+     (should-not (assq 'start-waiter calls)))))
+
+(ert-deftest claude-code-ide-test-tmux-create-terminal-remote-dir ()
+  "A remote working directory is refused."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer t)
+   (should-error (claude-code-ide-tmux-create-terminal
+                  "*c*" "/ssh:host:/proj" "claude" nil "claude-proj-1")
+                 :type 'user-error)
+   (should-not calls)))
+
+(ert-deftest claude-code-ide-test-tmux-terminate-or-keep ()
+  "Cleaning up ends the CLI, except for a kept or another backend's one."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer t)
+   (let ((process (cdr (claude-code-ide-tmux-show-terminal "*c*" "s1" "%3" 4711)))
+         (kill '("kill-session" "-t" "=s1")))
+     (claude-code-ide-tmux-terminate nil)
+     (process-put process 'claude-code-ide-tmux-keep t)
+     (claude-code-ide-tmux-terminate process)
+     (should-not (member kill calls))
+     (process-put process 'claude-code-ide-tmux-keep nil)
+     (claude-code-ide-tmux-terminate process)
+     (should (member kill calls))
+     ;; Exiting Emacs keeps the instances
+     (should (memq #'claude-code-ide-tmux--keep-all kill-emacs-hook))
+     (claude-code-ide-tmux--keep-all)
+     (should (process-get process 'claude-code-ide-tmux-keep)))))
+
+(ert-deftest claude-code-ide-test-tmux-cleanup-ends-cli ()
+  "Cleaning up a session ends its CLI in tmux."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer t)
+   (let* ((terminal (claude-code-ide-tmux-show-terminal "*c*" "s1" "%3" 4711))
+          (session (claude-code-ide-tests--make-session "/tmp/proj/" :session-id "x")))
+     (unwind-protect
+         (progn
+           (setf (claude-code-ide-mcp-session-buffer session) (car terminal)
+                 (claude-code-ide-mcp-session-process session) (cdr terminal))
+           (claude-code-ide--cleanup-session session)
+           (should (member '("kill-session" "-t" "=s1") calls))
+           (should-not (buffer-live-p (car terminal)))
+           (should-not (process-live-p (cdr terminal))))
+       (claude-code-ide-tests--stop-all-sessions)))))
+
+(ert-deftest claude-code-ide-test-tmux-detached ()
+  "When the tmux client ends, the instance is cleaned up and its CLI kept."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer t)
+   (let ((process (cdr (claude-code-ide-tmux-show-terminal "*c*" "s1" "%3" 4711))))
+     (should (memq #'claude-code-ide-tmux--detached ghostel-tmux-detach-hook))
+     ;; Another controller's end changes nothing
+     (with-temp-buffer (claude-code-ide-tmux--detached))
+     (should-not (process-get process 'claude-code-ide-tmux-keep))
+     (with-current-buffer controller (claude-code-ide-tmux--detached))
+     (should (process-get process 'claude-code-ide-tmux-keep))
+     (with-timeout (5 (error "Stand-in process still running"))
+       (while (process-live-p process) (sleep-for 0.05)))))
+  (with-temp-buffer
+    (should-error (claude-code-ide-tmux-detach) :type 'user-error)))
+
+(ert-deftest claude-code-ide-test-tmux-waiter ()
+  "The stand-in ends with the CLI, and when Emacs closes its input."
+  (dolist (end (list #'delete-process nil))
+    (let* ((cli (make-process :name "cci-tmux-cli" :command '("sleep" "30")
+                              :noquery t))
+           (waiter (claude-code-ide-tmux--start-waiter (process-id cli))))
+      (unwind-protect
+          (progn
+            (accept-process-output waiter 0.3)
+            (should (process-live-p waiter))
+            (if end (funcall end cli) (process-send-eof waiter))
+            (with-timeout (10 (error "Stand-in process still running"))
+              (while (process-live-p waiter)
+                (accept-process-output waiter 0.05))))
+        (delete-process cli)
+        (delete-process waiter)))))
+
+(ert-deftest claude-code-ide-test-tmux-record-and-orphans ()
+  "Recorded instances are found again, except those Emacs runs."
+  (claude-code-ide-tests--with-tmux-mocks
+   (:output "%3 4711" :show-buffer t)
+   (let ((process (cdr (claude-code-ide-tmux-show-terminal "*c*" "s1" "%3" 4711)))
+         record)
+     (claude-code-ide-tmux-record-session
+      process '(:session-id "claude-proj-1" :directory "/tmp/zażółć #{x}/" :port 20001))
+     (setq record (car (last (car calls))))
+     (should (equal (seq-take (car calls) 3) '("set-option" "-t" "=s1:")))
+     (plist-put spec :output (concat record "\nbroken\n"))
+     (let ((entry (car (claude-code-ide-tmux-orphans nil))))
+       (should (equal (plist-get entry :directory) "/tmp/zażółć #{x}/"))
+       (should (equal (plist-get entry :tmux-session) "s1"))
+       (should (equal (plist-get entry :tmux-pane) "%3"))
+       (should (equal (plist-get entry :tmux-pid) 4711)))
+     (should-not (claude-code-ide-tmux-orphans '("claude-proj-1")))
+     ;; No server
+     (plist-put spec :output nil)
+     (should-not (claude-code-ide-tmux-orphans nil)))))
+
+(ert-deftest claude-code-ide-test-tmux-uses-ghostel-paths ()
+  "Input, reflow guard and size syncing treat tmux as a ghostel client."
+  (let ((claude-code-ide-terminal-backend 'tmux))
+    (should (claude-code-ide--ghostel-terminal-p))
+    (should (equal (alist-get 'tmux claude-code-ide--reflow-advice)
+                   (alist-get 'ghostel claude-code-ide--reflow-advice)))
+    (cl-letf (((symbol-function 'claude-code-ide-tmux-available-p) (lambda () nil)))
+      (should-error (claude-code-ide--terminal-ensure-backend) :type 'user-error))))
 
 (provide 'claude-code-ide-tests)
 
