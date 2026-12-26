@@ -2440,6 +2440,65 @@ sibling instance."
       (claude-code-ide-mcp-http-server--handle-get mock-request)
       (should (equal claude-code-ide-mcp-server-tests--last-response-status 404)))))
 
+;;; MCP HTTP Server Error Reply Tests
+
+(defmacro claude-code-ide-mcp-server-tests--with-posts (replies &rest body)
+  "Run BODY with POST requests given as JSON strings.
+REPLIES is a variable that collects the parsed replies, newest first."
+  (declare (indent 1))
+  `(let (,replies)
+     (cl-letf (((symbol-function 'ws-headers)
+                (lambda (_) '((:POST . "/mcp/test-session"))))
+               ((symbol-function 'ws-body) #'identity)
+               ((symbol-function 'claude-code-ide-mcp-http-server--send-json-response)
+                (lambda (_request _status reply)
+                  (push (json-parse-string (json-encode reply) :object-type 'alist)
+                        ,replies))))
+       ,@body)))
+
+(defun claude-code-ide-mcp-server-tests--reply-summary (reply)
+  "Return the id, error code and error message of REPLY."
+  (let ((err (alist-get 'error reply)))
+    (list (alist-get 'id reply) (alist-get 'code err) (alist-get 'message err))))
+
+(ert-deftest claude-code-ide-mcp-server-test-json-rpc-errors ()
+  "Test that failed requests get an error reply with their own id."
+  (skip-unless (require 'web-server nil t))
+  (require 'claude-code-ide-mcp-http-server)
+  (let ((claude-code-ide-mcp-server-tools
+         (list (list :function #'ignore :name "needs_arg" :description "Test"
+                     :args '((:name "path" :type string :description "Path"))))))
+    (pcase-dolist
+        (`(,body . ,expected)
+         '(("{\"id\":7,\"method\":\"nope\"}" 7 -32601 "Method not found")
+           ("{\"id\":\"a\",\"method\":\"tools/call\",\"params\":{\"name\":\"nope\"}}"
+            "a" -32602 "Unknown tool: nope")
+           ("{\"id\":9,\"method\":\"tools/call\",\"params\":{\"name\":\"needs_arg\",\"arguments\":{}}}"
+            9 -32602 "Missing required argument: path")
+           ("{not json" :null -32700 "Parse error")))
+      (claude-code-ide-mcp-server-tests--with-posts replies
+        (claude-code-ide-mcp-http-server--handle-post body)
+        (should (equal (mapcar #'claude-code-ide-mcp-server-tests--reply-summary replies)
+                       (list expected)))))))
+
+(ert-deftest claude-code-ide-mcp-server-test-interrupted-request-ids ()
+  "Test the ids of cancelled and failed requests, also with a nested request."
+  (skip-unless (require 'web-server nil t))
+  (require 'claude-code-ide-mcp-http-server)
+  (pcase-dolist (`(,condition ,code) '((json-rpc-error -32602) (quit -32001) (error -32603)))
+    (claude-code-ide-mcp-server-tests--with-posts replies
+      (cl-letf (((symbol-function 'claude-code-ide-mcp-http-server--dispatch)
+                 (lambda (method _params)
+                   (when (equal method "outer")
+                     (claude-code-ide-mcp-http-server--handle-post
+                      "{\"id\":2,\"method\":\"inner\"}")
+                     (signal condition (list -32602 "Bad"))))))
+        (claude-code-ide-mcp-http-server--handle-post "{\"id\":1,\"method\":\"outer\"}"))
+      (should (equal (mapcar (lambda (reply)
+                               (seq-take (claude-code-ide-mcp-server-tests--reply-summary reply) 2))
+                             replies)
+                     `((1 ,code) (2 nil)))))))
+
 ;;; MCP Server Session Context Tests
 
 (ert-deftest claude-code-ide-mcp-server-test-session-registration ()
