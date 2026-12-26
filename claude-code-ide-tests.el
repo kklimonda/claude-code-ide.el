@@ -5548,6 +5548,20 @@ Binds `calls', a list of what was called, newest first."
     (cl-letf (((symbol-function 'claude-code-ide-tmux-available-p) (lambda () nil)))
       (should-error (claude-code-ide--terminal-ensure-backend) :type 'user-error))))
 
+(ert-deftest claude-code-ide-test-client-buffer-directory ()
+  "Commands run from a rexel or tmux buffer find the instance's project."
+  (let ((dir (file-name-as-directory (make-temp-file "claude-dir" t))))
+    (unwind-protect
+        (with-temp-buffer
+          (setq default-directory (expand-file-name "~/"))
+          (claude-code-ide--setup-ghostel-client-buffer
+           (current-buffer) (directory-file-name dir))
+          (should (equal default-directory dir))
+          (should (equal list-buffers-directory dir))
+          (cl-letf (((symbol-function 'project-current) #'ignore))
+            (should (equal (claude-code-ide--get-working-directory) dir))))
+      (delete-directory dir t))))
+
 (provide 'claude-code-ide-tests)
 
 ;; Local Variables:

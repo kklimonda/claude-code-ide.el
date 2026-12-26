@@ -1476,7 +1476,7 @@ Signals an error if terminal fails to initialize."
                                     buffer-name working-dir claude-cmd env-vars session-id))
                    (buffer (car result)))
               (setq created-buffer buffer)
-              (claude-code-ide--setup-ghostel-client-buffer buffer)
+              (claude-code-ide--setup-ghostel-client-buffer buffer working-dir)
               result))
 
            (t
@@ -1673,9 +1673,14 @@ way: leave this nil to run /ide yourself."
   :type 'boolean
   :group 'claude-code-ide)
 
-(defun claude-code-ide--setup-ghostel-client-buffer (buffer)
-  "Prepare BUFFER, a buffer of rexel or ghostel-tmux, to show a Claude Code instance."
+(defun claude-code-ide--setup-ghostel-client-buffer (buffer working-dir)
+  "Prepare BUFFER to show the Claude Code instance that runs in WORKING-DIR.
+BUFFER is a buffer of rexel or ghostel-tmux.  Neither gives it the
+directory of its program, which commands run from it need to find the
+project."
   (with-current-buffer buffer
+    (setq default-directory (file-name-as-directory (expand-file-name working-dir)))
+    (setq-local list-buffers-directory default-directory)
     (claude-code-ide--disable-ghostel-title-tracking)
     (claude-code-ide--apply-ghostel-evil-escape)))
 
@@ -1755,7 +1760,7 @@ terminal buffer."
                      buffer-name (plist-get entry :rex-session)
                      (plist-get entry :rex-block))))
                  (buffer (car buffer-and-process)))
-            (claude-code-ide--setup-ghostel-client-buffer buffer)
+            (claude-code-ide--setup-ghostel-client-buffer buffer working-dir)
             (claude-code-ide--attach-terminal session buffer (cdr buffer-and-process))
             (claude-code-ide--display-buffer-in-side-window buffer)
             (when claude-code-ide-reattach-reconnect
